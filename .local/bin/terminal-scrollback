@@ -1,0 +1,167 @@
+#!/usr/bin/bash
+set -eu
+
+# Only intercept the private dump names produced by the two native actions.
+private_dump() {
+    [[ -f $1 && ! -L $1 && -O $1 && $(stat -c '%a' -- "$1") == 600 ]]
+}
+
+ghostty_dump() {
+    local root dir name
+    root=$(realpath -- "${TMPDIR:-${TMP:-/tmp}}") || return 1
+    dir=${1%/*}
+    name=${dir##*/}
+    [[ ${1##*/} == screen.txt && ${dir%/*} == "$root" &&
+       $name =~ ^[A-Za-z0-9_-]{22}$ && ! -L $dir && -O $dir &&
+       $(stat -c '%a' -- "$dir") =~ ^[0-7][0145][0145]$ ]] && private_dump "$1"
+}
+
+# Only relay a dump to a waiting ZLE widget in the focused Ghostty window.
+active_ghostty() {
+    /usr/bin/hyprctl -j activewindow | /usr/bin/python -c '
+import json, os, re, sys
+w = json.load(sys.stdin)
+addr = w.get("address", "")
+target = w.get("pid", 0)
+if not re.fullmatch(r"0x[0-9a-f]+", addr) or target <= 1:
+    sys.exit(1)
+pid = int(sys.argv[1])
+while pid > 1 and pid != target:
+    with open(f"/proc/{pid}/status") as proc:
+        pid = int(next(line for line in proc if line.startswith("PPid:")).split()[1])
+if pid != target or not os.path.samefile(f"/proc/{pid}/exe", "/usr/bin/ghostty"):
+    sys.exit(1)
+print(addr)' "$PPID"
+}
+
+request_path() {
+    local address
+    [[ -d ${XDG_RUNTIME_DIR:-} && -O $XDG_RUNTIME_DIR && $(stat -c '%a' -- "$XDG_RUNTIME_DIR") == 700 ]] || return 1
+    address=$(active_ghostty) || return 1
+    printf '%s/terminal-scrollback-%s\n' "$XDG_RUNTIME_DIR" "$address"
+}
+
+remove_dump() {
+    rm -f -- "$1"
+    rmdir -- "${1%/*}" 2>/dev/null || :
+}
+
+open_viewer() {
+    local dump=$1 viewer attempt config=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/scrollback-viewer.conf
+    [[ -r $config ]] || { remove_dump "$dump"; return 1; }
+    # The dump has no surface ID. Open it independently of focus.
+    /usr/bin/env -u TERMINAL_SCROLLBACK_AGENT /usr/bin/ghostty \
+        --class=local.scrollback.viewer --title=Scrollback \
+        --config-file="$config" \
+        -e "${0%/*}/terminal-scrollback" --agent-view "$dump" >/dev/null 2>&1 &
+    viewer=$!
+    for ((attempt=0; attempt<60; attempt++)); do
+        [[ -e $dump ]] || return 0
+        kill -0 "$viewer" 2>/dev/null || break
+        sleep .05
+    done
+    ghostty_dump "$dump" && remove_dump "$dump"
+    return 1
+}
+
+case ${0##*/} in
+    xdg-open)
+        if [[ $# == 1 && $1 =~ ^/.*/[A-Za-z0-9_-]{22}/screen\.txt$ ]]; then
+            # Never pass a rejected terminal capture to a desktop file handler.
+            [[ -x /usr/bin/ghostty && $(readlink -f "/proc/$PPID/exe") == "$(readlink -f /usr/bin/ghostty)" ]] || exit 1
+            ghostty_dump "$1" || exit 1
+            if [[ ${TERMINAL_SCROLLBACK_AGENT:-} == 1 ]]; then
+                open_viewer "$1"
+                exit
+            fi
+            status=1
+            if request=$(request_path); then
+                if [[ -d $request && -O $request && ! -L $request &&
+                      -p $request/capture && -O $request/capture && ! -L $request/capture ]]; then
+                    status=0
+                    /usr/bin/timeout 2 /usr/bin/dd if="$1" of="$request/capture" status=none || status=$?
+                elif [[ ! -e $request && ! -L $request ]]; then
+                    open_viewer "$1"
+                    exit
+                fi
+            fi
+            remove_dump "$1"
+            exit "$status"
+        fi
+        exec /usr/bin/xdg-open "$@"
+        ;;
+    vi)
+        if [[ $# == 1 && -n ${HERDR_SOCKET_PATH:-} && -n ${HERDR_BIN_PATH:-} &&
+              ${1##*/} =~ ^herdr-scrollback-[0-9]+-[0-9]+-[0-9]+\.txt$ ]] && private_dump "$1"; then
+            exec "${0%/*}/terminal-scrollback" < "$1"
+        fi
+        exec /usr/bin/vi "$@"
+        ;;
+esac
+
+view_scrollback() {
+    local bean=${XDG_CONFIG_HOME:-$HOME/.config}/nvim-bean/lua/bean
+    local -a editor=(/usr/bin/nvim -u NONE)
+    if [[ -x $HOME/.local/bin/nvim-bean && -r $bean/options.lua && -r $bean/themes.lua ]]; then
+        editor=("$HOME/.local/bin/nvim-bean" -u NONE --cmd 'lua require("bean.options").setup(); require("bean.themes").setup()')
+    fi
+    "${editor[@]}" -n -i NONE --cmd 'set nomodeline' - \
+        '+lua vim.cmd([=[
+setlocal buftype=nofile bufhidden=wipe noswapfile noundofile nomodifiable nowrap
+set clipboard=
+file [scrollback]
+autocmd TextYankPost <buffer> if v:event.operator ==# "y" && v:event.regname !=# "+" && v:event.regname !=# "_" | call setreg("+", v:event.regcontents, v:event.regtype) | endif
+syntax include @ScrollbackZsh syntax/zsh.vim
+syntax match ScrollbackCommandName /\%(^\s*\%(\%uF303.\{-}\)\?[❯❮]\s\+\)\@<=[[:alnum:]_./~-]\+/ contained
+syntax region ScrollbackCommand matchgroup=Directory start=/^\s*\%(\%uF303.\{-}\)\?[❯❮]\s\+/ end=/$/ oneline contains=@ScrollbackZsh,ScrollbackCommandName
+highlight default link ScrollbackCommandName zshCommands
+]=]); for group,key in pairs({zshCommands="COMMAND",zshPrecommand="PRECOMMAND"}) do local style=vim.env["SCROLLBACK_ZSH_"..key] or ""; local fg=style:match("fg=(#%x%x%x%x%x%x)%f[,%z]"); if fg then vim.api.nvim_set_hl(0,group,{fg=fg,bold=style:find(",bold",1,true)~=nil}) end end; vim.cmd("normal! G")' "$@"
+}
+
+if [[ ${1:-} == --agent ]]; then
+    shift
+    if [[ $# == 0 ]]; then
+        printf 'Usage: terminal-scrollback --agent PROGRAM [ARGS...]\n' >&2
+        exit 2
+    fi
+    config=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/scrollback-agent.conf
+    [[ -r $config ]] || { printf 'Missing config: %s\n' "$config" >&2; exit 1; }
+    export TERMINAL_SCROLLBACK_AGENT=1
+    exec /usr/bin/ghostty --class=local.scrollback.agent --config-file="$config" \
+        -e /usr/bin/env -u TERMINAL_SCROLLBACK_AGENT -- "$@"
+fi
+
+if [[ ${1:-} == --agent-view ]]; then
+    [[ $# == 2 ]] && ghostty_dump "$2" || exit 1
+    exec 0< "$2"
+    remove_dump "$2"
+    view_scrollback \
+        '+nnoremap <buffer> <C-S-y> <Cmd>q<CR>' \
+        '+xnoremap <buffer> <C-S-y> <Cmd>q<CR>'
+    exit
+fi
+
+if [[ ${1:-} == --zle ]]; then
+    [[ $# == 1 && -t 0 && -n ${GHOSTTY_SURFACE_ID:-} && -z ${TMUX:-}${HERDR_PANE_ID:-} ]] || exit 1
+    request=$(request_path) || exit 1
+    address=${request##*-}
+    umask 077
+    mkdir -- "$request" || exit 1
+    cleanup() {
+        rm -f -- "$request/capture" "$request/text"
+        rmdir -- "$request"
+    }
+    trap cleanup EXIT
+    mkfifo -- "$request/capture"
+    /usr/bin/hyprctl dispatch "hl.dsp.send_shortcut({mods=\"CTRL ALT SHIFT\",key=\"F12\",window=\"address:$address\"})" >/dev/null
+    /usr/bin/timeout 2 /usr/bin/cat "$request/capture" > "$request/text" || exit 1
+    exec 0< "$request/text"
+    cleanup
+    trap - EXIT
+    view_scrollback \
+        '+nnoremap <buffer> <C-S-y> <Cmd>q<CR>' \
+        '+xnoremap <buffer> <C-S-y> <Cmd>q<CR>'
+    exit
+fi
+
+view_scrollback "$@"
